@@ -1,0 +1,5 @@
+# 阅读/核验脚本的依赖（标准库之外）。pdfplumber 是首选解析后端；缺任一项时脚本会自动回退。
+pdfplumber>=0.11
+pypdf>=4.0
+rapidfuzz>=3.0
+# 可选系统工具：pdftotext/pdftoppm（poppler-utils）、tesseract-ocr（含 chi_sim 语言包）
