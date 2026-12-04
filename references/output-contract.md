@@ -39,9 +39,17 @@ EOF
 
 类型关键字：string/text、number/integer、boolean、array/list、object/dict、enum/allowed。
 
-## 3. 从笔记到字段：写 fields.md
+## 3. 从笔记到字段：先自动映射，再按需写 fields.md
 
-每个字段一节，标题写成 `## field: <字段名>`（字段名必须与契约完全一致，含大小写）。
+`finalize.py` 组装时，**fields.md 没有给出的契约字段会自动从 notes.md / notes.json 按字段名和说明的语义取值**
+（例如名字或说明含 evidence/证据 → 笔记里全部锚点整理成 `[{claim, location, page, quote, label}]`；
+含 sections/章节 → 各节标题、起始页、正文、锚点数；含 card/研究问题/方法/局限 → 论文卡片表对应行；
+含 knowledge/知识点 → 知识点条目；含 not_reported/未报告 → 边界块对应分类；含 uncertain → `[?]` 行与"不确定"块；
+answer/结论 → "答案/结论/一句话"块；summary → "一句话总结"块）。自动映射的字段在字段表里标 `✓auto`，
+并在 `verification` 里记一条 `contract.autofilled_from_notes`，说明内容来自笔记、未经逐字段改写。
+
+时间充足时再写 fields.md 精修：每个字段一节，标题写成 `## field: <字段名>`（字段名必须与契约完全一致，含大小写）。
+fields.md 里给了值的字段优先，不会被自动映射覆盖。
 
 | 契约字段类型 | fields.md 写法 |
 |---|---|
@@ -68,14 +76,22 @@ EOF
 
 ## 4. 组装
 
+日常只用一条命令（自动带上工作目录里的 notes.md / notes.json / anchor_report.json / fields.md / paper.json / structure.json）：
+
+```bash
+python3 $SKILL_DIR/scripts/finalize.py --case /input/case.json [--status "<状态>" --reason "<原因>"] [--pdf "<pdf>"]
+```
+
+需要单独控制参数时再直接调用：
+
 ```bash
 python3 $SKILL_DIR/scripts/build_result.py --case /input/case.json --fields /app/work/fields.md \
   --notes /app/work/notes.md --notes-json /app/work/notes.json --report /app/work/anchor_report.json \
   --paper /app/work/paper/paper.json --source "<pdf>" --status "<状态>" --reason "<原因>" --out /app/output/result.json
 ```
 
-脚本做的事：填齐契约字段；类型/枚举校验；补 case_id、status_reason、sources（含 sha256）、uncertainties、
-evidence_check、artifacts、handoff、generated_at；打印字段表。退出码 1 表示有必需字段缺失或类型错误——
+脚本做的事：填齐契约字段（fields.md → 自动映射）；类型/枚举校验；补 case_id、status_reason、sources（含 sha256）、uncertainties、
+evidence_check、run_stats、artifacts、handoff、generated_at；打印字段表。退出码 1 表示有必需字段缺失或类型错误——
 文件仍会写出，但必须修好再结束。
 
 契约没有的字段（信封）默认追加；若契约明确要求"只能有这些字段"（task.md 说明），加 `--no-envelope`（见脚本 -h）。
@@ -95,9 +111,9 @@ evidence_check、artifacts、handoff、generated_at；打印字段表。退出�
 
 ## 5. 占位结果与增量更新
 
-- 解析完立刻写占位：`build_result.py --case /input/case.json --out /app/output/result.json --placeholder`
-  （状态 partial，handoff 说明"阅读尚未开始"）。
-- 每完成一个大板块可重跑 build_result 覆盖；最后一次用正式 fields.md。
+- 解析完立刻运行 `finalize.py`：没有 notes.md 时写占位结果（状态 partial，handoff 说明"阅读尚未开始"）。
+- 之后**每追加一段笔记就重跑 `finalize.py`**：结果随笔记逐步变完整，中途超时也保留已写内容。
+- 最后一次用 `--status` / `--reason` 如实收尾；fields.md 可选。
 
 ## 6. 状态判定规则（与 references/fields.md 第 7 节一致）
 
