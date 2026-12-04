@@ -28,6 +28,9 @@ import os
 import re
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from paperlib import ANCHOR_RE, parse_anchor  # noqa: E402
+
 CONTRACT_KEYS = ("output_contract", "outputContract", "output_contract_fields", "required_outputs", "expected_outputs",
                 "contract", "outputs", "result_schema", "schema")
 CASE_ID_KEYS = ("case_id", "caseId", "caseID", "input_id", "inputId", "instance_id")
@@ -157,6 +160,142 @@ def sha256(path):
     return h.hexdigest()[:16]
 
 
+# ---- 契约字段缺失时，从 notes.md / notes.json 自动映射（并在 verification 里如实标注）
+FIELD_PATTERNS = [
+    ("answer", r"answer|结论|conclusion|result$|response|回答|答案"),
+    ("summary", r"summary|overview|abstract|tl;?dr|总结|摘要|概要|一句话"),
+    ("sections", r"section|chapter|章节|structure|outline|骨架|结构化"),
+    ("evidence", r"evidence|citation|source|quote|证据|来源|出处|定位"),
+    ("card", r"card|卡片|research_question|question|研究问题|dataset|^data$|数据|method|方法|finding|发现|limitation|局限|前提|assumption|condition|条件"),
+    ("knowledge", r"knowledge|concept|term|glossary|知识点|概念|术语"),
+    ("argument", r"argument|reasoning|logic|论证|逻辑链"),
+    ("boundaries", r"boundar|边界|not_reported|unreported|missing|gap|未报告"),
+    ("uncertainties", r"uncertain|doubt|不确定|存疑"),
+    ("translation", r"translation|translated|译文|翻译"),
+    ("notes", r"notes?|markdown|笔记|全文"),
+]
+
+
+def _clean(s):
+    return re.sub(r"【[^】]*】", "", s or "").strip()
+
+
+def _block(notes_text, *words):
+    """返回 notes.md 中标题含 words 之一的块（去掉锚点），找不到返回 ''。"""
+    lines, out, on = notes_text.splitlines(), [], False
+    for ln in lines:
+        if ln.startswith("#"):
+            on = any(w in ln for w in words)
+            if on:
+                continue
+        if on:
+            out.append(ln)
+    return "\n".join(_clean(l) for l in out if l.strip()).strip()
+
+
+def _bullets(block):
+    return [re.sub(r"^\s*[-*]\s+", "", l).strip() for l in block.splitlines() if re.match(r"^\s*[-*]\s+", l)]
+
+
+def _card_rows(notes_text):
+    rows = {}
+    for ln in notes_text.splitlines():
+        if ln.strip().startswith("|") and "字段" not in ln:
+            cells = [c.strip() for c in ln.strip().strip("|").split("|")]
+            if len(cells) >= 2 and cells[0] and not re.fullmatch(r":?-{2,}:?", cells[0]):
+                rows[cells[0]] = _clean(cells[1])
+    return rows
+
+
+def autofill_value(name, desc, notes_text, nj):
+    """按字段名/说明的语义从笔记取值；无法判断返回 None。"""
+    key = f"{name} {desc}".lower()
+    for kind, pat in FIELD_PATTERNS:
+        if re.search(pat, name.lower()) or (desc and re.search(pat, key)):
+            break
+    else:
+        kind = None
+    if kind == "answer":
+        b = _block(notes_text, "答案", "结论", "一句话")
+        return b or None
+    if kind == "summary":
+        b = _block(notes_text, "一句话", "总览", "总结")
+        return b or (nj or {}).get("title")
+    if kind == "sections":
+        secs = (nj or {}).get("sections") or []
+        out = []
+        for s in secs:
+            if s.get("level", 2) > 3:
+                continue
+            paras = [_clean(p) for p in (s.get("paragraphs") or []) if _clean(p)]
+            pages = sorted({int(x) for x in re.findall(r"p\.(\d+)", "\n".join(s.get("paragraphs") or []) + s.get("title", ""))})
+            out.append({"title": _clean(s.get("title", "")), "page": pages[0] if pages else None,
+                        "summary": "\n".join(paras)[:1500], "anchors": s.get("n_anchors", len(s.get("anchors") or []))})
+        return out or None
+    if kind == "evidence":
+        out = []
+        for ln in notes_text.splitlines():
+            for m in ANCHOR_RE.finditer(ln):
+                a = parse_anchor(m.group(1))
+                if not a:
+                    continue
+                out.append({"claim": _clean(ln)[:200], "location": f"p.{a['page']}" + (f"¶{a['para']}" if a.get("para") else ""),
+                            "page": a["page"], "quote": a.get("quote") or "", "label": a.get("label") or ""})
+        return out or None
+    if kind == "card":
+        rows = _card_rows(notes_text)
+        nm = name.lower()
+        want = {"research_question": "研究问题", "question": "研究问题", "data": "数据", "dataset": "数据", "method": "方法",
+                "findings": "发现", "conclusion": "结论", "limitations": "局限", "assumptions": "前提", "conditions": "条件"}
+        for k, zh in want.items():
+            if k in nm or zh in name:
+                return rows.get(zh) or (_block(notes_text, zh) or None)
+        return rows or (_block(notes_text, "论文卡片") or None)
+    if kind == "knowledge":
+        kps = (nj or {}).get("knowledge_points") or []
+        out = [{"id": k.get("id"), "name": k.get("name"), "aliases": k.get("aliases"), "english": k.get("english"),
+                "definition": k.get("definition")} for k in kps]
+        return out or None
+    if kind == "argument":
+        return _block(notes_text, "论证") or None
+    if kind == "boundaries":
+        b = _block(notes_text, "边界")
+        if not b:
+            return None
+        cats, cur = {}, None
+        for ln in b.splitlines():
+            if ln.strip() in ("已报告", "未报告", "无法判断", "材料冲突"):
+                cur = ln.strip(); cats[cur] = []
+            elif cur and ln.strip():
+                cats[cur].append(ln.strip())
+        return cats or b
+    if kind == "uncertainties":
+        q = [l.strip() for l in notes_text.splitlines() if "[?]" in l]
+        b = _block(notes_text, "不确定", "存疑", "无法判断")
+        return ([_clean(x) for x in q] + _bullets(b)) or None
+    if kind == "translation":
+        return _block(notes_text, "译文") or None
+    if kind == "notes":
+        return notes_text or None
+    return None
+
+
+def coerce(value, typ):
+    """把自动映射的值整理成契约要求的类型（能整理就整理，整理不了原样返回让类型检查报出来）。"""
+    if value is None or not typ:
+        return value
+    t = str(typ).lower()
+    if t in ("array", "list", "[]") and isinstance(value, str):
+        return [value]
+    if t in ("string", "text", "str", "markdown", "md") and isinstance(value, list):
+        return "\n".join(str(x) for x in value)
+    if t in ("object", "dict", "map", "struct", "json") and isinstance(value, list):
+        return {"items": value}
+    if t in ("object", "dict", "map", "struct", "json") and isinstance(value, str):
+        return {"text": value}
+    return value
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--case", required=True)
@@ -188,8 +327,17 @@ def main():
     status_names = [n for n in names if n.lower() in ("status", "state", "run_status", "运行状态")]
     status_name = status_names[0] if status_names else "status"
 
-    values = {} if a.placeholder else parse_fields_md(a.fields)
-    problems, missing = [], []
+    values = {} if (a.placeholder or not a.fields) else parse_fields_md(a.fields)
+    notes_text = ""
+    nj = None
+    if not a.placeholder and a.notes and os.path.exists(a.notes):
+        notes_text = open(a.notes, encoding="utf-8").read()
+    if not a.placeholder and a.notes_json and os.path.exists(a.notes_json):
+        try:
+            nj = json.load(open(a.notes_json, encoding="utf-8"))
+        except Exception:
+            nj = None
+    problems, missing, autofilled = [], [], []
     result = {}
     if not a.placeholder and case_id is not None and "case_id" not in names:
         result["case_id"] = case_id
@@ -201,6 +349,12 @@ def main():
         if isinstance(v, dict) and v.get("__invalid_json__"):
             problems.append(f"{n}: JSON 解析失败 — {v['error']}")
             v = None
+        if v is None or (isinstance(v, str) and not v.strip()) or (isinstance(v, (list, dict)) and not v):
+            # fields.md 没给值：先尝试从 notes.md / notes.json 按语义映射（如实记录）
+            auto = None if a.placeholder else autofill_value(n, f.get("description") or "", notes_text, nj)
+            if auto is not None and not (isinstance(auto, str) and not auto.strip()):
+                v = coerce(auto, f.get("type"))
+                autofilled.append(n)
         if v is None or (isinstance(v, str) and not v.strip()) or (isinstance(v, (list, dict)) and not v):
             if f["required"] and n != status_name:
                 missing.append(n)
@@ -269,6 +423,9 @@ def main():
                          "result": "pass" if not missing else "fail", "detail": "齐全" if not missing else "缺失：" + "、".join(missing)})
     verification.append({"check": "contract.types", "criterion": "字段类型/枚举符合契约",
                          "result": "pass" if not problems else "fail", "detail": "正确" if not problems else "；".join(problems)[:300]})
+    if autofilled:
+        verification.append({"check": "contract.autofilled_from_notes", "criterion": "fields.md 未给出的字段由 notes.md 按语义自动映射（内容来自笔记，未经逐字段改写）",
+                             "result": "pass", "detail": "自动映射：" + "、".join(autofilled)})
     verification.append({"check": "parse.status", "criterion": "材料解析状态（与案例状态分开）",
                          "result": "pass" if parse_status == "ok" else "fail", "detail": parse_detail or "ok"})
     n_fail = sum(1 for v in verification if v["result"] == "fail")
@@ -323,7 +480,25 @@ def main():
     arts = [p for p in [a.notes, a.notes_json, a.report, a.structure] if p and os.path.exists(p)]
     if arts and "artifacts" not in result:
         envelope["artifacts"] = [{"path": os.path.basename(p), "sha256_16": sha256(p)} for p in arts]
-    envelope["generated_at"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    envelope_t = dt.datetime.now(dt.timezone.utc).timestamp()
+    envelope["generated_at"] = dt.datetime.fromtimestamp(envelope_t, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # ---- 运行统计（效率证据）：解析完成 → 结果落盘 的墙钟时间、笔记规模
+    stats = {}
+    if a.paper and os.path.exists(a.paper):
+        try:
+            stats["seconds_parse_to_result"] = int(envelope_t - os.path.getmtime(a.paper))
+        except Exception:
+            pass
+    if notes_text:
+        stats["notes_chars"] = len(notes_text)
+        stats["anchors_in_notes"] = len(ANCHOR_RE.findall(notes_text))
+    if a.notes_json and os.path.exists(a.notes_json):
+        try:
+            stats["knowledge_points"] = len((json.load(open(a.notes_json, encoding="utf-8")) or {}).get("knowledge_points") or [])
+        except Exception:
+            pass
+    if stats:
+        envelope.setdefault("run_stats", stats)
     if status_val not in ("成功", "success"):
         envelope.setdefault("handoff", {"status": STATUS_MAP.get(status_val, status_val),
                                          "stuck_at": a.reason or "见 status_reason",
@@ -343,6 +518,8 @@ def main():
     for f in fields:
         v = result.get(f["name"])
         mark = "✓" if v not in (None, "", [], {}) else ("✗ 缺失" if f["required"] else "○ 可空")
+        if f["name"] in autofilled:
+            mark = "✓auto"
         desc = (f.get("description") or "")[:60]
         shown = (json.dumps(v, ensure_ascii=False)[:50] + "…") if isinstance(v, (dict, list)) else str(v)[:50]
         print(f"  {mark:6} {f['name']:<24} {shown:<50} {desc}")

@@ -71,6 +71,20 @@ def strip_numbering(title):
     return title.strip()
 
 
+NEG_RE = re.compile(r"\b(?:not|no|never|cannot|can't|without|fails?|failed|unable|neither|nor|lack(?:s|ing)?)\b"
+                    r"|不|未|无|没有|无法|不能|非|缺|失败", re.I)
+
+
+def negation_cues(s):
+    """返回文本里出现的否定词（去重，最多 3 个）；没有则返回空串。"""
+    found = []
+    for m in NEG_RE.finditer(s or ""):
+        w = m.group(0).lower()
+        if w not in found:
+            found.append(w)
+    return "、".join(found[:3])
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("notes")
@@ -106,6 +120,8 @@ def main():
     anchors = iter_anchors(text)
     results = []
     n_weak = 0
+    lines_all = text.splitlines()
+    n_neg = 0
     for raw in ANCHOR_RE.finditer(text):
         anc = parse_anchor(raw.group(1))
         ln = text.count("\n", 0, raw.start()) + 1
@@ -121,6 +137,13 @@ def main():
             warnings.append(f"L{ln}: 【{r['raw'][:50]}】 {r['detail']}，建议改为逐字引文")
         elif r["kind"] in ("page", "label"):
             n_weak += 1
+        # ---- 否定一致性：引文是否定句而笔记陈述不是（意义反转）
+        if anc.get("quote") and r["ok"]:
+            claim = ANCHOR_RE.sub("", lines_all[ln - 1] if ln - 1 < len(lines_all) else "")
+            nq = negation_cues(anc["quote"])
+            if nq and not negation_cues(claim):
+                n_neg += 1
+                warnings.append(f"L{ln}: 引文含否定表述「{nq}」但笔记陈述没有否定，核对是否把结论写反了：{claim.strip()[:50]}")
     n_quote = sum(1 for r in results if r["kind"] == "quote" and r["ok"])
     if n_weak:
         infos.append(f"{n_weak} 个锚点没有引文（仅页码/段落/图表号），属弱锚点；关键结论请补逐字引文")
@@ -291,6 +314,9 @@ def main():
         {"check": "status_line", "criterion": "运行状态行取值合法且有原因",
          "result": "pass" if st and any(v in st.group(1) for v in STATUS_VALUES) and not any("缺少「- 原因」" in w for w in warnings) else "fail",
          "detail": st.group(1).strip()[:60] if st else "缺少状态行"},
+        {"check": "negation_consistency", "criterion": "带引文锚点的否定表述与笔记陈述一致（没有把原文否定写成肯定）",
+         "result": "pass" if n_neg == 0 else "fail",
+         "detail": "未发现意义反转" if n_neg == 0 else f"{n_neg} 处引文为否定句而陈述为肯定，见 warnings"},
     ]
     for c in checks:
         c["result"] = c["result"] if c["result"] in ("pass", "fail") else "fail"
